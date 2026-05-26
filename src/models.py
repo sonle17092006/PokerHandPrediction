@@ -22,8 +22,15 @@ def get_vanilla_models():
         "SVM_linear": SVC(kernel="linear", random_state=42),
         "SVM_rbf": SVC(kernel="rbf", random_state=42),
         "SVM_poly": SVC(kernel="poly", degree=3, random_state=42),
-        "XGBoost": xgb.XGBClassifier(n_estimators=100, random_state=42, n_jobs=-1, verbosity=0),
-        "LightGBM": lgb.LGBMClassifier(n_estimators=100, random_state=42, n_jobs=-1, verbose=-1),
+        # Force 10 classes so tiny CV folds with missing rare classes don't crash
+        "XGBoost": xgb.XGBClassifier(
+            n_estimators=100, random_state=42, n_jobs=-1, verbosity=0,
+            objective="multi:softprob", num_class=10
+        ),
+        "LightGBM": lgb.LGBMClassifier(
+            n_estimators=100, random_state=42, n_jobs=-1, verbose=-1,
+            objective="multiclass", num_class=10
+        ),
         "MLP": MLPClassifier(hidden_layer_sizes=(128, 64), max_iter=300, random_state=42),
     }
 
@@ -36,11 +43,18 @@ def get_tuned_models():
         "SVM_linear": SVC(kernel="linear", C=1.0, random_state=42),
         "SVM_rbf": SVC(kernel="rbf", C=10.0, gamma="scale", random_state=42),
         "SVM_poly": SVC(kernel="poly", degree=4, C=10.0, random_state=42),
-        "XGBoost": xgb.XGBClassifier(n_estimators=500, max_depth=10, learning_rate=0.1,
-                                     random_state=42, n_jobs=-1, verbosity=0,
-                                     eval_metric="mlogloss"),
-        "LightGBM": lgb.LGBMClassifier(n_estimators=500, max_depth=15, learning_rate=0.1,
-                                        random_state=42, n_jobs=-1, verbose=-1),
+        # Force 10 classes so tiny CV folds with missing rare classes don't crash
+        "XGBoost": xgb.XGBClassifier(
+            n_estimators=500, max_depth=10, learning_rate=0.1,
+            random_state=42, n_jobs=-1, verbosity=0,
+            objective="multi:softprob", num_class=10,
+            eval_metric="mlogloss"
+        ),
+        "LightGBM": lgb.LGBMClassifier(
+            n_estimators=500, max_depth=15, learning_rate=0.1,
+            random_state=42, n_jobs=-1, verbose=-1,
+            objective="multiclass", num_class=10
+        ),
         "MLP": MLPClassifier(hidden_layer_sizes=(256, 128, 64), max_iter=500,
                              random_state=42, early_stopping=True),
     }
@@ -93,19 +107,29 @@ class PokerTransformer(nn.Module):
 
         if num_features == 10:
             # --- Raw mode: card embedding ---
-            self.card_embed = nn.Embedding(32, embed_dim)  # suit*14+rank max ~56, use 32
+            # suit (1-4) * 14 + rank (1-13) can reach ~4*14+13=69 → use safe vocab size
+            self.card_embed = nn.Embedding(128, embed_dim)
             self.pos_enc = PositionalEncoding(embed_dim, max_len=20, dropout=dropout)
             self.use_raw = True
-            seq_len = 5
-            mlp_input = embed_dim * seq_len
+            self.raw_seq_len = 5
+            # We fuse CLS + flattened card tokens via concatenation
+            mlp_input = embed_dim * (1 + self.raw_seq_len)
         else:
             # --- FE mode: patch embedding ---
             self.use_raw = False
             self.patch_proj = nn.Linear(patch_size, embed_dim)
             self.pos_enc = PositionalEncoding(embed_dim, max_len=200, dropout=dropout)
-            n_patches = num_features // patch_size
+
+            # Handle feature counts that are not perfect multiples of patch_size
+            # by computing how many patches we need after padding
+            self._fe_pad = (patch_size - num_features % patch_size) % patch_size
+            effective_feats = num_features + self._fe_pad
+            n_patches = effective_feats // patch_size
             self.num_patches = n_patches
-            mlp_input = embed_dim * n_patches
+            self.effective_num_features = effective_feats
+
+            # We fuse CLS + flattened patch tokens via concatenation
+            mlp_input = embed_dim * (1 + n_patches)
 
         # CLS token
         self.cls_token = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
@@ -137,12 +161,16 @@ class PokerTransformer(nn.Module):
             # Each card: suit * 14 + rank
             suits = x[:, 0::2]   # (B, 5) S1,S2,S3,S4,S5
             ranks = x[:, 1::2]   # (B, 5) C1,C2,C3,C4,C5
-            card_tokens = suits * 14 + ranks  # (B, 5) unique card ID
+            # Embedding requires Long indices, not Float
+            card_tokens = (suits * 14 + ranks).long()  # (B, 5) unique card ID
 
             tokens = self.card_embed(card_tokens)  # (B, 5, embed_dim)
             tokens = self.pos_enc(tokens)
         else:
             # x shape: (B, N) -> chunk into patches
+            # Pad if necessary so that num_features is divisible by patch_size
+            if self._fe_pad > 0:
+                x = torch.nn.functional.pad(x, (0, self._fe_pad))
             x_2d = x.view(B, self.num_patches, self.patch_size)  # (B, n_patches, patch_size)
             tokens = self.patch_proj(x_2d)  # (B, n_patches, embed_dim)
             tokens = self.pos_enc(tokens)
@@ -156,7 +184,8 @@ class PokerTransformer(nn.Module):
         cls_out = out[:, 0]  # CLS token
         flat_out = out[:, 1:].flatten(1)  # all other tokens
 
-        combined = (cls_out + flat_out) / 2.0
+        # Correct fusion: concatenate CLS + flattened tokens (matches mlp_input size)
+        combined = torch.cat([cls_out, flat_out], dim=1)
         return self.head(self.dropout(combined))
 
 

@@ -58,3 +58,14 @@ data/test.csv
 # OS
 .DS_Store
 Thumbs.db
+
+# AI tooling / Claude Code local settings (never commit)
+.claude/
+
+# Environment & tooling
+.env
+.env.*
+.python-version
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
