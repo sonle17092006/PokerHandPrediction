@@ -1,19 +1,20 @@
 """
 All model definitions for Poker Hand Prediction.
+Supports both raw (10-col) and feature-engineered (N-col) inputs.
 """
 import torch
 import torch.nn as nn
+import numpy as np
+import xgboost as xgb
+import lightgbm as lgb
 from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.svm import SVC
 from sklearn.neural_network import MLPClassifier
-import xgboost as xgb
-import lightgbm as lgb
 
 
 def get_vanilla_models():
-    """Return dict of models for vanilla benchmark (no hyperparams tuned yet)."""
     return {
         "LogisticRegression": LogisticRegression(max_iter=1000, random_state=42, n_jobs=-1),
         "DecisionTree": DecisionTreeClassifier(random_state=42),
@@ -28,7 +29,6 @@ def get_vanilla_models():
 
 
 def get_tuned_models():
-    """Return dict of tuned models for feature-engineered benchmark."""
     return {
         "LogisticRegression": LogisticRegression(max_iter=2000, random_state=42, n_jobs=-1, C=1.0),
         "DecisionTree": DecisionTreeClassifier(max_depth=20, random_state=42),
@@ -46,123 +46,188 @@ def get_tuned_models():
     }
 
 
-class TransformerSmall(nn.Module):
-    def __init__(self, num_classes=10, vocab_size=32, embed_dim=64, num_heads=4,
-                 num_layers=2, ff_dim=128, dropout=0.2):
+# ============================================================
+# Transformer Models - unified architecture for raw & FE data
+# ============================================================
+
+class PositionalEncoding(nn.Module):
+    def __init__(self, d_model, max_len=100, dropout=0.1):
         super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embed_dim)
-        self.pos_embedding = nn.Parameter(torch.randn(1, 10, embed_dim) * 0.02)
+        self.dropout = nn.Dropout(p=dropout)
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-np.log(10000.0) / d_model))
+        pe[:, 0::2] = torch.sin(position * div_term)
+        if d_model > 1:
+            pe[:, 1::2] = torch.cos(position * div_term[:d_model // 2])
+        self.register_buffer("pe", pe.unsqueeze(0))
+
+    def forward(self, x):
+        x = x + self.pe[:, :x.size(1)]
+        return self.dropout(x)
+
+
+class PokerTransformer(nn.Module):
+    """
+    Unified Transformer for poker hand prediction.
+    Handles both raw 10-col input and feature-engineered input.
+
+    For raw (10 features, 5 cards):
+      - Treats each of 5 cards as a token: (suit * 14 + rank) -> embed
+      - Transformer processes 5 card tokens
+      - CLS token for classification
+
+    For FE (N features):
+      - Flattens all features into a single sequence via patch embedding
+      - Transformer processes patch tokens
+      - CLS token for classification
+    """
+
+    def __init__(self, num_classes=10, num_features=10,
+                 embed_dim=128, num_heads=8, num_layers=4,
+                 ff_dim=256, dropout=0.1, patch_size=5):
+        super().__init__()
+        self.num_features = num_features
+        self.patch_size = patch_size
+        self.num_cards = 5
+
+        if num_features == 10:
+            # --- Raw mode: card embedding ---
+            self.card_embed = nn.Embedding(32, embed_dim)  # suit*14+rank max ~56, use 32
+            self.pos_enc = PositionalEncoding(embed_dim, max_len=20, dropout=dropout)
+            self.use_raw = True
+            seq_len = 5
+            mlp_input = embed_dim * seq_len
+        else:
+            # --- FE mode: patch embedding ---
+            self.use_raw = False
+            self.patch_proj = nn.Linear(patch_size, embed_dim)
+            self.pos_enc = PositionalEncoding(embed_dim, max_len=200, dropout=dropout)
+            n_patches = num_features // patch_size
+            self.num_patches = n_patches
+            mlp_input = embed_dim * n_patches
+
+        # CLS token
+        self.cls_token = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
+
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=embed_dim, nhead=num_heads, dim_feedforward=ff_dim,
             dropout=dropout, batch_first=True, activation="gelu"
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+
+        self.norm = nn.LayerNorm(embed_dim)
         self.dropout = nn.Dropout(dropout)
-        self.fc = nn.Sequential(
-            nn.Linear(embed_dim * 10, 256),
+
+        # Classification head
+        self.head = nn.Sequential(
+            nn.Linear(mlp_input, 512),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(256, 128),
+            nn.Linear(512, 256),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(128, num_classes)
+            nn.Linear(256, num_classes)
         )
 
     def forward(self, x):
-        x = self.embedding(x) + self.pos_embedding
-        x = self.transformer(x)
-        x = x.flatten(1)
-        return self.fc(self.dropout(x))
+        B = x.size(0)
+        if self.use_raw:
+            # x shape: (B, 10) -> split into 5 cards
+            # Each card: suit * 14 + rank
+            suits = x[:, 0::2]   # (B, 5) S1,S2,S3,S4,S5
+            ranks = x[:, 1::2]   # (B, 5) C1,C2,C3,C4,C5
+            card_tokens = suits * 14 + ranks  # (B, 5) unique card ID
+
+            tokens = self.card_embed(card_tokens)  # (B, 5, embed_dim)
+            tokens = self.pos_enc(tokens)
+        else:
+            # x shape: (B, N) -> chunk into patches
+            x_2d = x.view(B, self.num_patches, self.patch_size)  # (B, n_patches, patch_size)
+            tokens = self.patch_proj(x_2d)  # (B, n_patches, embed_dim)
+            tokens = self.pos_enc(tokens)
+
+        # Prepend CLS token
+        cls_tokens = self.cls_token.expand(B, -1, -1)
+        tokens = torch.cat([cls_tokens, tokens], dim=1)  # (B, seq+1, embed_dim)
+
+        out = self.transformer(tokens)
+        out = self.norm(out)
+        cls_out = out[:, 0]  # CLS token
+        flat_out = out[:, 1:].flatten(1)  # all other tokens
+
+        combined = (cls_out + flat_out) / 2.0
+        return self.head(self.dropout(combined))
+
+
+class TransformerSmall(nn.Module):
+    def __init__(self, num_classes=10, num_features=10):
+        super().__init__()
+        self.model = PokerTransformer(
+            num_classes=num_classes, num_features=num_features,
+            embed_dim=64, num_heads=4, num_layers=2,
+            ff_dim=128, dropout=0.2, patch_size=5
+        )
+
+    def forward(self, x):
+        return self.model(x)
 
 
 class TransformerMedium(nn.Module):
-    def __init__(self, num_classes=10, vocab_size=32, embed_dim=128, num_heads=8,
-                 num_layers=4, ff_dim=256, dropout=0.15):
+    def __init__(self, num_classes=10, num_features=10):
         super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embed_dim)
-        self.pos_embedding = nn.Parameter(torch.randn(1, 10, embed_dim) * 0.02)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=embed_dim, nhead=num_heads, dim_feedforward=ff_dim,
-            dropout=dropout, batch_first=True, activation="gelu"
-        )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.dropout = nn.Dropout(dropout)
-        self.fc = nn.Sequential(
-            nn.Linear(embed_dim * 10, 512),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(512, 256),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(256, num_classes)
+        self.model = PokerTransformer(
+            num_classes=num_classes, num_features=num_features,
+            embed_dim=128, num_heads=8, num_layers=4,
+            ff_dim=256, dropout=0.15, patch_size=7
         )
 
     def forward(self, x):
-        x = self.embedding(x) + self.pos_embedding
-        x = self.transformer(x)
-        x = x.flatten(1)
-        return self.fc(self.dropout(x))
+        return self.model(x)
 
 
 class TransformerBig(nn.Module):
-    def __init__(self, num_classes=10, vocab_size=32, embed_dim=256, num_heads=16,
-                 num_layers=6, ff_dim=512, dropout=0.1):
+    def __init__(self, num_classes=10, num_features=10):
         super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embed_dim)
-        self.pos_embedding = nn.Parameter(torch.randn(1, 10, embed_dim) * 0.02)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=embed_dim, nhead=num_heads, dim_feedforward=ff_dim,
-            dropout=dropout, batch_first=True, activation="gelu"
-        )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.dropout = nn.Dropout(dropout)
-        self.fc = nn.Sequential(
-            nn.Linear(embed_dim * 10, 1024),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(1024, 512),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(512, 256),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(256, num_classes)
+        self.model = PokerTransformer(
+            num_classes=num_classes, num_features=num_features,
+            embed_dim=256, num_heads=16, num_layers=6,
+            ff_dim=512, dropout=0.1, patch_size=7
         )
 
     def forward(self, x):
-        x = self.embedding(x) + self.pos_embedding
-        x = self.transformer(x)
-        x = x.flatten(1)
-        return self.fc(self.dropout(x))
+        return self.model(x)
 
 
-def train_transformer(model, X, y, epochs=30, batch_size=512, lr=1e-3,
+# ============================================================
+# Training & Evaluation
+# ============================================================
+
+def train_transformer(model, X, y, epochs=50, batch_size=512, lr=1e-3,
                       weight_decay=1e-4, device="cuda", class_weights=None,
-                      scheduler=True, early_stopping_patience=5):
-    """Train a PyTorch Transformer model."""
+                      scheduler=True, early_stopping_patience=7):
     from torch.utils.data import TensorDataset, DataLoader
     from torch.optim import AdamW
     from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts
 
     model = model.to(device)
-
-    # Create class weights if provided
     if class_weights is not None:
         class_weights = torch.FloatTensor(class_weights).to(device)
-
     criterion = nn.CrossEntropyLoss(weight=class_weights)
     optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
     if scheduler:
         scheduler = CosineAnnealingWarmRestarts(optimizer, T_0=10, T_mult=2)
 
-    X_tensor = torch.LongTensor(X).to(device)
+    X_tensor = torch.FloatTensor(X).to(device)
     y_tensor = torch.LongTensor(y).to(device)
     dataset = TensorDataset(X_tensor, y_tensor)
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=0)
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=0,
+                        drop_last=False)
 
     best_loss = float("inf")
     patience_counter = 0
+    best_state = None
 
     for epoch in range(epochs):
         model.train()
@@ -175,11 +240,10 @@ def train_transformer(model, X, y, epochs=30, batch_size=512, lr=1e-3,
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             epoch_loss += loss.item()
-
         if scheduler:
             scheduler.step()
 
-        avg_loss = epoch_loss / len(loader)
+        avg_loss = epoch_loss / max(len(loader), 1)
         if avg_loss < best_loss:
             best_loss = avg_loss
             patience_counter = 0
@@ -189,18 +253,18 @@ def train_transformer(model, X, y, epochs=30, batch_size=512, lr=1e-3,
             if patience_counter >= early_stopping_patience:
                 break
 
-    if patience_counter > 0 and "best_state" in dir():
+    if best_state is not None:
         model.load_state_dict(best_state)
     model.to(device)
     return model
 
 
-def evaluate_transformer(model, X, y, device="cuda", batch_size=2048):
-    """Evaluate a PyTorch Transformer model."""
+def evaluate_transformer(model, X, y, device="cuda", batch_size=4096):
     from torch.utils.data import TensorDataset, DataLoader
+    from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 
     model.eval()
-    X_tensor = torch.LongTensor(X).to(device)
+    X_tensor = torch.FloatTensor(X).to(device)
     y_tensor = torch.LongTensor(y).to(device)
     dataset = TensorDataset(X_tensor, y_tensor)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
@@ -215,15 +279,23 @@ def evaluate_transformer(model, X, y, device="cuda", batch_size=2048):
 
     all_preds = np.array(all_preds)
     all_labels = np.array(all_labels)
-    return all_preds, all_labels
+
+    metrics = {
+        "accuracy": accuracy_score(all_labels, all_preds),
+        "f1_macro": f1_score(all_labels, all_preds, average="macro", zero_division=0),
+        "f1_weighted": f1_score(all_labels, all_preds, average="weighted", zero_division=0),
+        "precision": precision_score(all_labels, all_preds, average="weighted", zero_division=0),
+        "recall": recall_score(all_labels, all_preds, average="weighted", zero_division=0),
+        "error_count": int(np.sum(all_preds != all_labels)),
+    }
+    return all_preds, all_labels, metrics
 
 
-def predict_transformer(model, X, device="cuda", batch_size=2048):
-    """Predict with a PyTorch Transformer model."""
+def predict_transformer(model, X, device="cuda", batch_size=4096):
     from torch.utils.data import TensorDataset, DataLoader
 
     model.eval()
-    X_tensor = torch.LongTensor(X).to(device)
+    X_tensor = torch.FloatTensor(X).to(device)
     dataset = TensorDataset(X_tensor)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
 
@@ -233,5 +305,4 @@ def predict_transformer(model, X, device="cuda", batch_size=2048):
             outputs = model(batch_X)
             preds = outputs.argmax(dim=1)
             all_preds.extend(preds.cpu().numpy())
-
     return np.array(all_preds)

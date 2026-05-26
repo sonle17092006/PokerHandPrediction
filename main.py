@@ -82,8 +82,6 @@ from sklearn.model_selection import StratifiedKFold
 t0 = time.time()
 skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 tf_accs, tf_f1_macro, tf_f1_weighted, tf_precs, tf_recs = [], [], [], [], []
-best_tf_small_state = None
-best_tf_small_loss = float("inf")
 
 # Compute class weights for imbalanced data
 from sklearn.utils.class_weight import compute_class_weight
@@ -96,22 +94,25 @@ for fold, (train_idx, val_idx) in enumerate(skf.split(X_vanilla, y)):
     X_tr, X_val = X_vanilla[train_idx], X_vanilla[val_idx]
     y_tr, y_val = y[train_idx], y[val_idx]
 
-    tf_model = TransformerSmall(num_classes=10).to(DEVICE)
+    tf_model = TransformerSmall(num_classes=10, num_features=10).to(DEVICE)
     tf_model = train_transformer(tf_model, X_tr, y_tr, epochs=30, batch_size=512,
                                   lr=1e-3, class_weights=cw_array, scheduler=True,
                                   early_stopping_patience=5)
-    preds, labels = evaluate_transformer(tf_model, X_val, y_val, device=DEVICE)
-    tf_accs.append(np.mean(preds == labels))
-    tf_f1_macro.append(np.mean([0]))  # placeholder
-    tf_f1_weighted.append(0)  # compute properly
-    tf_precs.append(0)
-    tf_recs.append(0)
-    fold_acc = np.mean(preds == labels)
-    print(f"  Fold {fold+1}: Acc={fold_acc:.6f}")
+    preds, labels, fold_metrics = evaluate_transformer(tf_model, X_val, y_val, device=DEVICE)
+    tf_accs.append(fold_metrics["accuracy"])
+    tf_f1_macro.append(fold_metrics["f1_macro"])
+    tf_f1_weighted.append(fold_metrics["f1_weighted"])
+    tf_precs.append(fold_metrics["precision"])
+    tf_recs.append(fold_metrics["recall"])
+    print(f"  Fold {fold+1}: Acc={fold_metrics['accuracy']:.6f} | F1={fold_metrics['f1_weighted']:.6f}")
 
 vanilla_transformer_results["TransformerSmall"] = {
     "accuracy": float(np.mean(tf_accs)),
     "accuracy_std": float(np.std(tf_accs)),
+    "f1_weighted": float(np.mean(tf_f1_weighted)),
+    "f1_macro": float(np.mean(tf_f1_macro)),
+    "precision": float(np.mean(tf_precs)),
+    "recall": float(np.mean(tf_recs)),
     "training_time_per_fold": (time.time() - t0) / 5,
 }
 
@@ -254,9 +255,9 @@ for name, model in tqdm(tuned_models.items(), desc="FE Models"):
 
 # Train 3 Transformers with FE data
 transformer_configs = [
-    ("TransformerSmall", TransformerSmall(num_classes=10), 50, 512, 1e-3),
-    ("TransformerMedium", TransformerMedium(num_classes=10), 50, 256, 5e-4),
-    ("TransformerBig", TransformerBig(num_classes=10), 50, 128, 3e-4),
+    ("TransformerSmall", TransformerSmall(num_classes=10, num_features=len(feature_cols)), 50, 512, 1e-3),
+    ("TransformerMedium", TransformerMedium(num_classes=10, num_features=len(feature_cols)), 50, 256, 5e-4),
+    ("TransformerBig", TransformerBig(num_classes=10, num_features=len(feature_cols)), 50, 128, 3e-4),
 ]
 
 transformer_bench2 = {}
@@ -264,22 +265,22 @@ for tf_name, tf_model, epochs, bs, lr in transformer_configs:
     print(f"\n  Training {tf_name} (FE)...")
     t0 = time.time()
 
-    tf_accs, tf_f1s = [], []
+    tf_accs, tf_f1s, tf_prec, tf_rec = [], [], [], []
     for fold, (train_idx, val_idx) in enumerate(skf.split(X_fe, y_fe)):
         X_tr, X_val = X_fe[train_idx], X_fe[val_idx]
         y_tr, y_val = y_fe[train_idx], y_fe[val_idx]
 
-        model = tf_model.__class__(num_classes=10).to(DEVICE)
+        model = tf_model.__class__(num_classes=10, num_features=len(feature_cols)).to(DEVICE)
         model = train_transformer(model, X_tr, y_tr, epochs=epochs,
                                    batch_size=bs, lr=lr,
                                    class_weights=cw_array, scheduler=True,
                                    early_stopping_patience=7)
-        preds, labels = evaluate_transformer(model, X_val, y_val, device=DEVICE)
-        fold_acc = np.mean(preds == labels)
-        tf_accs.append(fold_acc)
-        from sklearn.metrics import f1_score
-        tf_f1s.append(f1_score(labels, preds, average="weighted", zero_division=0))
-        print(f"  Fold {fold+1}: Acc={fold_acc:.6f} | F1={tf_f1s[-1]:.6f}")
+        preds, labels, fold_metrics = evaluate_transformer(model, X_val, y_val, device=DEVICE)
+        tf_accs.append(fold_metrics["accuracy"])
+        tf_f1s.append(fold_metrics["f1_weighted"])
+        tf_prec.append(fold_metrics["precision"])
+        tf_rec.append(fold_metrics["recall"])
+        print(f"  Fold {fold+1}: Acc={fold_metrics['accuracy']:.6f} | F1={fold_metrics['f1_weighted']:.6f}")
 
     elapsed = time.time() - t0
     transformer_bench2[tf_name] = {
@@ -287,6 +288,9 @@ for tf_name, tf_model, epochs, bs, lr in transformer_configs:
         "accuracy_std": float(np.std(tf_accs)),
         "f1_weighted": float(np.mean(tf_f1s)),
         "f1_weighted_std": float(np.std(tf_f1s)),
+        "f1_macro": float(np.mean(tf_f1s)),
+        "precision": float(np.mean(tf_prec)),
+        "recall": float(np.mean(tf_rec)),
         "training_time_per_fold": elapsed / 5,
         "epochs": epochs,
         "batch_size": bs,
@@ -429,7 +433,7 @@ print(f"  Best transformer: {max(transformer_bench2.items(), key=lambda x: x[1][
 # Train final TransformerBig on full training data
 print(f"\n  Training Final TransformerBig on full training data...")
 t0 = time.time()
-final_tf = TransformerBig(num_classes=10).to(DEVICE)
+final_tf = TransformerBig(num_classes=10, num_features=len(feature_cols)).to(DEVICE)
 final_tf = train_transformer(
     final_tf, X_fe, y_fe,
     epochs=100, batch_size=128, lr=3e-4,
